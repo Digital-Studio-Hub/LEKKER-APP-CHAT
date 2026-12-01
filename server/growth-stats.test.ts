@@ -263,6 +263,19 @@ test("SAST bucketing is done in the query and the response keeps the database ca
   assert.equal(isIsoDate("2026-06-16"), true);
 });
 
+test("bot prefix is a literal starts_with and auto-reply text is not activity", () => {
+  for (const sql of Object.values(GROWTH_STATS_SQL)) {
+    assert.match(sql, /starts_with\(username, 'cledwyn_ws_'\)|starts_with\(u\.username, 'cledwyn_ws_'\)/);
+    assert.doesNotMatch(sql, /LIKE/i);
+  }
+  assert.match(GROWTH_STATS_SQL.active, /m\.content = u\.auto_reply_message/);
+  assert.match(GROWTH_STATS_SQL.active, /btrim\(u\.auto_reply_message\) <> ''/);
+  assert.match(GROWTH_STATS_SQL.active, /m\.type = 'text'/);
+  assert.doesNotMatch(GROWTH_STATS_SQL.totals, /auto_reply_message/);
+  assert.doesNotMatch(GROWTH_STATS_SQL.daily, /auto_reply_message/);
+  assert.match(ACTIVE_USER_BASIS, /auto_reply_message/);
+});
+
 test("response has counts only and drops phones, emails, and names returned by the database", async () => {
   const { db } = statsDb({
     users: 8,

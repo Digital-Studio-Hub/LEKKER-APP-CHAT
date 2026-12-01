@@ -17,9 +17,18 @@ import rateLimit from "express-rate-limit";
  * users has no last_seen. users.updated_at moves on profile writes, so it is
  * not presence. A sent chat message is a per-user timestamp
  * (chat_messages.sender_id + chat_messages.created_at), so DAU/WAU/MAU are
- * derived from that event. Cledwyn workspace bots (username prefix
- * cledwyn_ws_, see server/cledwyn-group.ts) are excluded from the counts and
- * their usernames are not selected.
+ * derived from that event.
+ *
+ * Cledwyn workspace bots use the literal username prefix cledwyn_ws_
+ * (server/cledwyn-group.ts). The prefix is matched with starts_with, because
+ * LIKE treats "_" as a single-character wildcard.
+ *
+ * Auto-replies are ordinary chat_messages rows whose sender is the idle
+ * recipient (server/routes.ts). There is no source column, and this endpoint
+ * does not add one. A text row whose content equals that sender's current
+ * users.auto_reply_message is left out of the active counts. A manual send of
+ * that same text is left out too. An auto-reply sent under an older template
+ * still counts, because the row does not record which template was used.
  */
 
 export const GROWTH_STATS_PATH = "/api/internal/growth-stats";
@@ -27,8 +36,12 @@ export const GROWTH_STATS_TIMEZONE = "Africa/Johannesburg";
 export const GROWTH_STATS_TOKEN_ENV = "GROWTH_STATS_TOKEN";
 export const GROWTH_STATS_MAX_DAYS = 366;
 export const GROWTH_STATS_DEFAULT_DAYS = 30;
-/** Distinct people who sent a chat message. Windows end on `range.to`. */
-export const ACTIVE_USER_BASIS = "chat_messages.created_at by sender_id";
+/**
+ * Distinct people who sent a chat message, other than the current auto-reply
+ * template. Windows end on `range.to`.
+ */
+export const ACTIVE_USER_BASIS =
+  "chat_messages.created_at by sender_id, excluding text equal to users.auto_reply_message";
 /** Matches CLEDWYN_BOT_USERNAME_PREFIX in server/cledwyn-group.ts. */
 export const CLEDWYN_BOT_USERNAME_PREFIX = "cledwyn_ws_";
 
@@ -85,7 +98,16 @@ export function sastDayExpr(column: string): string {
 
 const USER_DAY = sastDayExpr("created_at");
 const MESSAGE_DAY = sastDayExpr("m.created_at");
-const NOT_BOT = `(username IS NULL OR username NOT LIKE '${CLEDWYN_BOT_USERNAME_PREFIX}%')`;
+/** Literal prefix. LIKE would treat each "_" in cledwyn_ws_ as one wildcard character. */
+const NOT_BOT = `(username IS NULL OR NOT starts_with(username, '${CLEDWYN_BOT_USERNAME_PREFIX}'))`;
+const NOT_BOT_OR_AUTO_REPLY = `
+starts_with(u.username, '${CLEDWYN_BOT_USERNAME_PREFIX}')
+      OR (
+        u.auto_reply_message IS NOT NULL
+        AND btrim(u.auto_reply_message) <> ''
+        AND m.type = 'text'
+        AND m.content = u.auto_reply_message
+      )`.trim();
 
 export const GROWTH_STATS_SQL = {
   totals: `
@@ -116,7 +138,9 @@ FROM (
     AND NOT EXISTS (
       SELECT 1 FROM users u
       WHERE u.id = m.sender_id
-        AND u.username LIKE '${CLEDWYN_BOT_USERNAME_PREFIX}%'
+        AND (
+          ${NOT_BOT_OR_AUTO_REPLY}
+        )
     )
 ) activity
 `.trim(),
