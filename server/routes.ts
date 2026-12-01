@@ -109,6 +109,7 @@ import {
 } from "./lekker-connect";
 import { normaliseMobile, phoneToPlaceholderEmail, phoneToUsername } from "../shared/mobile-utils";
 import { createOtpLimiters } from "./otp-rate-limit";
+import { registerGrowthStatsRoute } from "./growth-stats";
 import type { User } from "@shared/schema";
 function rejectBlockedContent(res: Response, ...texts: Array<string | null | undefined>): boolean {
   for (const text of texts) {
@@ -409,6 +410,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       },
     });
   });
+
+  registerGrowthStatsRoute(app);
 
   app.post("/api/auth/send-phone-code", otpSendLimiters, async (req: Request, res: Response) => {
     try {
