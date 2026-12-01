@@ -1,6 +1,6 @@
 import type { Express, Request, Response } from "express";
 import { createServer, type Server } from "node:http";
-import rateLimit, { type Options } from "express-rate-limit";
+import rateLimit from "express-rate-limit";
 import { registerSchema, loginSchema, updateProfileSchema, updatePersonalCareSchema, users, chatMessages, passwordResetCodes, phoneVerificationCodes, emailVerificationCodes, userEmails } from "@shared/schema";
 import { bindingFromUser, parseDefaultWorkspaceId } from "@shared/chat-profile";
 import {
@@ -108,6 +108,7 @@ import {
   claimBookingHold,
 } from "./lekker-connect";
 import { normaliseMobile, phoneToPlaceholderEmail, phoneToUsername } from "../shared/mobile-utils";
+import { createOtpLimiters } from "./otp-rate-limit";
 import type { User } from "@shared/schema";
 function rejectBlockedContent(res: Response, ...texts: Array<string | null | undefined>): boolean {
   for (const text of texts) {
@@ -228,19 +229,17 @@ const DIRECTORY_DATA: DirectoryEntry[] = [
 const SERVICE_TYPES = [...new Set(DIRECTORY_DATA.map((d) => d.serviceType))].sort();
 const PROVINCES = [...new Set(DIRECTORY_DATA.map((d) => d.province))].sort();
 
-/** Cloud Run sets Forwarded; disable both related validators or OTP/auth can 500. */
-const RATE_LIMIT_VALIDATE = {
-  xForwardedForHeader: false,
-  forwardedHeader: false,
-} as const;
-
+// express-rate-limit validation stays on. server/index.ts sets trust proxy to 1,
+// so the X-Forwarded-For check passes. The Forwarded-header check only logs when
+// that header is set and req.ip is still the socket address; with one trusted hop
+// and Cloud Run's X-Forwarded-For, req.ip is the client. v8 logs validation
+// failures and does not fail the request.
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many login attempts. Please try again in 15 minutes." },
-  validate: RATE_LIMIT_VALIDATE,
 });
 
 const registerLimiter = rateLimit({
@@ -249,7 +248,6 @@ const registerLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many registration attempts. Please try again later." },
-  validate: RATE_LIMIT_VALIDATE,
 });
 
 function sanitizeUser(user: any) {
@@ -323,18 +321,17 @@ async function resolveUniqueUsername(phone: string): Promise<string> {
   return candidate;
 }
 
-const phoneVerifyLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { message: "Too many verification attempts. Please try again in an hour." },
-  validate: RATE_LIMIT_VALIDATE,
-  skip: (req) => {
-    const raw = req.body?.phone;
-    return raw ? isAppleReviewPhone(String(raw)) : false;
-  },
-});
+// Keys are read from req.body, so these run after express.json() (see server/index.ts).
+const otpLimiters = createOtpLimiters();
+const otpSendLimiters = [
+  otpLimiters.sendPerIdentifier15m,
+  otpLimiters.sendPerIdentifier1h,
+  otpLimiters.sendPerIp1h,
+];
+const otpVerifyLimiters = [
+  otpLimiters.verifyPerIdentifier15m,
+  otpLimiters.verifyPerIp15m,
+];
 
 async function handleAppleReviewVerify(
   req: Request,
@@ -413,7 +410,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     });
   });
 
-  app.post("/api/auth/send-phone-code", phoneVerifyLimiter, async (req: Request, res: Response) => {
+  app.post("/api/auth/send-phone-code", otpSendLimiters, async (req: Request, res: Response) => {
     try {
       const rawPhone = req.body.phone;
       if (!rawPhone || rawPhone.trim().length < 6) {
@@ -448,7 +445,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/auth/send-email-code", phoneVerifyLimiter, async (req: Request, res: Response) => {
+  app.post("/api/auth/send-email-code", otpSendLimiters, async (req: Request, res: Response) => {
     try {
       const { email, firstName } = req.body;
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -482,7 +479,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/auth/verify-email-code", phoneVerifyLimiter, async (req: Request, res: Response) => {
+  app.post("/api/auth/verify-email-code", otpVerifyLimiters, async (req: Request, res: Response) => {
     try {
       const { email, code } = req.body;
       if (!email || !code) {
@@ -521,7 +518,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/auth/verify-phone-code", phoneVerifyLimiter, async (req: Request, res: Response) => {
+  app.post("/api/auth/verify-phone-code", otpVerifyLimiters, async (req: Request, res: Response) => {
     try {
       const { code } = req.body;
       const phone = req.body.phone ? normalizePhone(req.body.phone.trim()) : "";
@@ -562,7 +559,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   /** WhatsApp OTP — passwordless login & registration (Guideline synergy with lekker.network) */
-  app.post("/api/auth/whatsapp/send-code", phoneVerifyLimiter, async (req: Request, res: Response) => {
+  app.post("/api/auth/whatsapp/send-code", otpSendLimiters, async (req: Request, res: Response) => {
     try {
       const rawPhone = req.body.phone;
       if (!rawPhone || String(rawPhone).trim().length < 6) {
@@ -630,7 +627,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/auth/whatsapp/verify", phoneVerifyLimiter, async (req: Request, res: Response) => {
+  app.post("/api/auth/whatsapp/verify", otpVerifyLimiters, async (req: Request, res: Response) => {
     try {
       const { code, displayName } = req.body;
       const phone = req.body.phone ? normaliseMobile(String(req.body.phone).trim()) : null;
@@ -934,7 +931,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     standardHeaders: true,
     legacyHeaders: false,
     message: { message: "Too many reset requests. Please try again later." },
-    validate: RATE_LIMIT_VALIDATE,
   });
 
   app.post("/api/auth/forgot-password", resetRequestLimiter, async (req: Request, res: Response) => {
@@ -2056,7 +2052,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     standardHeaders: true,
     legacyHeaders: false,
     message: { message: "Too many upload attempts. Please try again later." },
-    validate: RATE_LIMIT_VALIDATE,
   });
 
   app.post("/api/objects/upload", authMiddleware, uploadLimiter, async (req: AuthenticatedRequest, res: Response) => {
@@ -2834,7 +2829,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: "Too many requests. Please try again later." },
-    validate: RATE_LIMIT_VALIDATE as Partial<Options>,
   });
 
   app.get("/api/v1/network", authMiddleware, networkLimiter, async (req: AuthenticatedRequest, res: Response) => {
@@ -4264,7 +4258,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     max: 30,
     standardHeaders: true,
     legacyHeaders: false,
-    validate: RATE_LIMIT_VALIDATE,
   });
 
   app.get(
