@@ -51,6 +51,10 @@ test("identifier keys use E.164 phone or lowercased email for that route", () =>
     otpIdentifierKey(fakeReq("/api/auth/verify-email-code", { email: "USER@example.com" })),
     email,
   );
+  assert.equal(
+    otpIdentifierKey(fakeReq("/api/auth/verify-email-code", { email: "  User@Example.com  " })),
+    email,
+  );
   assert.equal(otpIdentifierKey(fakeReq("/api/auth/send-email-code", { email: "not-an-email" })), null);
   assert.equal(otpIdentifierKey(fakeReq("/api/auth/send-email-code", { email: " user@example.com" })), null);
 
@@ -344,6 +348,19 @@ test("wrong verify codes count and missing identifiers do not", async () => {
     assertLimited(
       await post(base, emailPath, { email: "person@example.com", code: "333333" }, "203.0.113.61"),
     );
+    // Surrounding spaces still hit the same verify bucket. The route trims before lookup.
+    assertLimited(
+      await post(base, emailPath, { email: "  person@example.com  ", code: "444444" }, "203.0.113.61"),
+    );
+
+    const spaced = "spaced@example.com";
+    const spacedIp = "203.0.113.62";
+    for (let i = 0; i < OTP_LIMITS.verifyPerIdentifierPer15Min - 1; i++) {
+      assert.equal((await post(base, emailPath, { email: spaced, code: "555555" }, spacedIp)).status, 400);
+    }
+    const padded = await post(base, emailPath, { email: `  ${spaced}  `, code: "555555" }, spacedIp);
+    assert.equal(padded.status, 400);
+    assertLimited(await post(base, emailPath, { email: spaced, code: "555555" }, spacedIp));
   });
 });
 

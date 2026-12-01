@@ -66,15 +66,21 @@ function phoneIdentifier(raw: unknown, whatsapp: boolean): string | null {
   return `phone:${fallback}`;
 }
 
-function emailIdentifier(raw: unknown): string | null {
-  if (typeof raw !== "string" || !EMAIL_RE.test(raw)) return null;
-  return `email:${raw.trim().toLowerCase()}`;
+function emailIdentifier(raw: unknown, trimBeforeValidate: boolean): string | null {
+  if (typeof raw !== "string") return null;
+  // verify-email-code looks the code up with email.trim().toLowerCase() and does
+  // not reject surrounding whitespace first. Trim before the pattern check so
+  // " user@example.com " shares the real address's bucket. send-email-code
+  // rejects that input with 400 before trim, so those requests stay unkeyed.
+  const value = trimBeforeValidate ? raw.trim() : raw;
+  if (!EMAIL_RE.test(value)) return null;
+  return `email:${value.trim().toLowerCase()}`;
 }
 
 /** E.164 phone or lowercased email for this OTP route. Null when the body cannot be keyed. */
 export function otpIdentifierKey(req: Request): string | null {
   const path = req.path || "";
-  if (path.includes("email")) return emailIdentifier(req.body?.email);
+  if (path.includes("email")) return emailIdentifier(req.body?.email, path.includes("verify"));
   return phoneIdentifier(req.body?.phone, path.includes("whatsapp"));
 }
 
