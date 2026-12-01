@@ -17,6 +17,11 @@ process.on("unhandledRejection", (reason) => {
 const app = express();
 const log = console.log;
 
+// Cloud Run has one Google front-end hop. Trust that hop only so req.ip is the
+// client address from X-Forwarded-For, not the proxy address 169.254.169.126.
+// A number (not `true`) stops clients from spoofing the leftmost entry.
+app.set("trust proxy", 1);
+
 // Chat payloads must never be cached — 304/empty bodies made the app wipe message threads.
 app.set("etag", false);
 app.use("/api", (_req, res, next) => {
