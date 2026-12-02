@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   View,
   Text,
@@ -20,37 +20,70 @@ import { isSmallScreen, fontScale } from "@/lib/responsive";
 import { getApiUrl } from "@/lib/query-client";
 import { COMMUNITY_GUIDELINES_URL, PRIVACY_POLICY_URL } from "@/constants/safety";
 import { KeyboardAwareScrollViewCompat } from "@/components/KeyboardAwareScrollViewCompat";
+import { readClipboardCode } from "@/lib/device-clipboard";
+import { resendLabel } from "@/lib/pending-signin";
+import { usePendingCodeStep } from "@/lib/use-pending-code-step";
 
 const lekkerLogo = require("../assets/images/lekker-logo.png");
-
-type Step = "phone" | "code";
 
 export default function LoginScreen() {
   const insets = useSafeAreaInsets();
   const { isLoggedIn, isLoading, verifyWhatsApp } = useAuth();
-  const [step, setStep] = useState<Step>("phone");
-  const [phone, setPhone] = useState("");
+  const {
+    ready,
+    step,
+    phone,
+    setPhone,
+    isExistingUser,
+    notice,
+    setNotice,
+    resumeGeneration,
+    cooldownMs,
+    restored,
+    markCodeSent,
+    changeNumber,
+    clearAfterSuccess,
+  } = usePendingCodeStep("login");
   const [code, setCode] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const [isExistingUser, setIsExistingUser] = useState(false);
-  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState<boolean | null>(null);
+  const termsChecked = acceptedTerms ?? restored;
 
-  const canSubmit = acceptedTerms && !isSubmitting;
+  const canSubmit = termsChecked && !isSubmitting;
+  const shownError = error || notice || "";
+
+  useEffect(() => {
+    if (step === "phone" && notice) setCode("");
+  }, [step, notice]);
+
+  useEffect(() => {
+    if (resumeGeneration === 0) return;
+    let cancelled = false;
+    void (async () => {
+      const digits = await readClipboardCode(Platform.OS, "resume");
+      if (cancelled || !digits) return;
+      setCode((current) => current || digits);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [resumeGeneration]);
 
   function requireTermsAccepted(): boolean {
-    if (acceptedTerms) return true;
+    if (termsChecked) return true;
     setError("You must accept the Terms, Privacy Policy, and Community Guidelines to continue.");
     return false;
   }
 
-  React.useEffect(() => {
+  useEffect(() => {
+    // Logged-in users leave this screen. Resume does not redirect anyone who is still signed out.
     if (!isLoading && isLoggedIn) {
       router.replace("/(tabs)");
     }
   }, [isLoading, isLoggedIn]);
 
-  if (isLoading) {
+  if (isLoading || !ready) {
     return (
       <View style={[styles.container, { paddingTop: insets.top }]}>
         <ActivityIndicator size="large" color={Colors.primary} />
@@ -62,6 +95,7 @@ export default function LoginScreen() {
 
   async function handleSendCode() {
     if (!requireTermsAccepted()) return;
+    if (step === "code" && cooldownMs > 0) return;
     const trimmed = phone.trim();
     if (trimmed.length < 8) {
       setError("Enter a valid South African mobile number");
@@ -69,6 +103,7 @@ export default function LoginScreen() {
     }
     setIsSubmitting(true);
     setError("");
+    setNotice(null);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     try {
       const res = await fetch(new URL("/api/auth/whatsapp/send-code", getApiUrl()).toString(), {
@@ -81,9 +116,8 @@ export default function LoginScreen() {
         setError(data.message || "Could not send code");
         return;
       }
-      setIsExistingUser(!!data.isExistingUser);
       setCode("");
-      setStep("code");
+      await markCodeSent(trimmed, !!data.isExistingUser);
     } catch {
       setError("Connection failed. Check your network and try again.");
     } finally {
@@ -110,6 +144,7 @@ export default function LoginScreen() {
         setError(result.message || "Verification failed");
         return;
       }
+      await clearAfterSuccess();
       router.replace("/(tabs)");
     } catch {
       setError("Connection failed. Check your network and try again.");
@@ -137,9 +172,9 @@ export default function LoginScreen() {
         </View>
 
         <View style={styles.formContainer}>
-          {error ? (
+          {shownError ? (
             <View style={styles.errorBanner}>
-              <Text style={styles.errorBannerText}>{error}</Text>
+              <Text style={styles.errorBannerText}>{shownError}</Text>
             </View>
           ) : null}
 
@@ -159,6 +194,7 @@ export default function LoginScreen() {
                 onChangeText={(t) => {
                   setPhone(t);
                   setError("");
+                  setNotice(null);
                 }}
                 keyboardType="phone-pad"
                 textContentType="telephoneNumber"
@@ -198,10 +234,28 @@ export default function LoginScreen() {
                 }}
                 keyboardType="number-pad"
                 textContentType="oneTimeCode"
+                autoComplete="sms-otp"
                 maxLength={6}
                 autoFocus
                 testID="login-code"
               />
+              <Pressable
+                onPress={() => {
+                  void (async () => {
+                    const digits = await readClipboardCode(Platform.OS, "tap");
+                    if (!digits) {
+                      setError("Copy the code, then tap Paste code.");
+                      return;
+                    }
+                    setCode(digits);
+                    setError("");
+                  })();
+                }}
+                style={styles.link}
+                testID="login-paste-code"
+              >
+                <Text style={styles.linkText}>Paste code</Text>
+              </Pressable>
               <Pressable
                 style={({ pressed }) => [
                   styles.button,
@@ -219,15 +273,23 @@ export default function LoginScreen() {
               </Pressable>
               <Pressable
                 onPress={() => {
-                  setStep("phone");
                   setCode("");
+                  void changeNumber();
                 }}
                 style={styles.link}
+                testID="login-change-number"
               >
                 <Text style={styles.linkText}>← Change number</Text>
               </Pressable>
-              <Pressable onPress={handleSendCode} style={styles.link} disabled={isSubmitting}>
-                <Text style={styles.linkText}>Resend code</Text>
+              <Pressable
+                onPress={handleSendCode}
+                style={styles.link}
+                disabled={isSubmitting || cooldownMs > 0}
+                testID="login-resend"
+              >
+                <Text style={[styles.linkText, cooldownMs > 0 && styles.linkTextDisabled]}>
+                  {resendLabel(cooldownMs)}
+                </Text>
               </Pressable>
             </>
           )}
@@ -235,15 +297,15 @@ export default function LoginScreen() {
           <Pressable
             style={styles.termsRow}
             onPress={() => {
-              setAcceptedTerms((v) => !v);
+              setAcceptedTerms(!termsChecked);
               if (error.includes("accept the Terms")) setError("");
             }}
             accessibilityRole="checkbox"
-            accessibilityState={{ checked: acceptedTerms }}
+            accessibilityState={{ checked: termsChecked }}
             testID="accept-terms-checkbox"
           >
-            <View style={[styles.termsCheckbox, acceptedTerms && styles.termsCheckboxChecked]}>
-              {acceptedTerms ? <Feather name="check" size={14} color={Colors.background} /> : null}
+            <View style={[styles.termsCheckbox, termsChecked && styles.termsCheckboxChecked]}>
+              {termsChecked ? <Feather name="check" size={14} color={Colors.background} /> : null}
             </View>
             <Text style={styles.termsText}>
               I agree to the{" "}
@@ -363,6 +425,7 @@ const styles = StyleSheet.create({
     fontSize: fontScale(13),
     color: Colors.primary,
   },
+  linkTextDisabled: { opacity: 0.5 },
   errorBanner: {
     backgroundColor: "rgba(255,80,80,0.15)",
     borderRadius: 10,
