@@ -54,7 +54,7 @@ import {
   type LekkerNetworkEntry,
   type WorkspaceDetail,
 } from "./lekkerNetwork";
-import { sendPasswordResetEmail, sendEmailVerificationEmail, sendSafetyReportAlertEmail } from "./gmail";
+import { sendPasswordResetEmail, sendEmailVerificationEmailDetailed, emailDeliveryMessage, sendSafetyReportAlertEmail } from "./gmail";
 import { sendPasswordResetSMS, sendPhoneVerificationSMS } from "./twilio";
 import { sendWhatsAppOtp, isWhatsAppOtpConfigured, whatsAppOtpConfigStatus } from "./whatsapp-otp";
 import { signAssertionForVerifiedChatUser } from "./mobile-user-assertion";
@@ -473,11 +473,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         expiresAt,
       });
 
-      await sendEmailVerificationEmail(email.trim().toLowerCase(), code, firstName || "there");
+      const delivery = await sendEmailVerificationEmailDetailed(email.trim().toLowerCase(), code, firstName || "there");
+      if (delivery.status !== "sent") {
+        return res.status(502).json({ message: emailDeliveryMessage(delivery) });
+      }
 
       res.json({ message: "Verification code sent to your email" });
-    } catch (err) {
-      console.error("Send email code error:", err);
+    } catch {
+      // Database errors can include the submitted values, including the code.
+      console.error("Send email code error");
       res.status(500).json({ message: "Failed to send email verification code. Please try again." });
     }
   });
@@ -984,8 +988,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       res.json({ message: "If an account exists, a reset code has been sent." });
-    } catch (error) {
-      console.error("Forgot password error:", error);
+    } catch {
+      // Database errors can include the submitted values, including the code.
+      console.error("Forgot password error");
       res.status(500).json({ message: "Something went wrong. Please try again." });
     }
   });
