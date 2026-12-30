@@ -1,54 +1,55 @@
 /**
  * Transactional email for Lekker Chat (verification, password reset, report alerts).
- *
- * Provider order when SYSTEM_EMAIL_PROVIDER=auto (default):
- *   1. SMTP2GO HTTP API (https://api.smtp2go.com/v3/email/send) if a key is set
- *   2. inbound.new / Lekker Mail if INBOUND_API_KEY is set (fallback)
- *   3. Zeptomail if SYSTEM_ZEPTOMAIL_API_KEY is set
+ * Sends only through the SMTP2GO HTTP API, once per email, with no fallback.
  *
  * Env:
- *   SMTP2GO_LEKKER_NETWORK_API_KEY — preferred (platform @lekker.network key)
- *   SMTP2GO_API_KEY                — used only if the lekker.network key is unset
- *   INBOUND_API_KEY                — inbound.new fallback
- *   SYSTEM_ZEPTOMAIL_API_KEY       — Zeptomail fallback
+ *   SMTP2GO_CHAT_API_KEY           — required; dedicated to Lekker Chat
  * Optional:
- *   SYSTEM_FROM_EMAIL              — default noreply@lekker.network (verified SMTP2GO sender domain)
+ *   SYSTEM_FROM_EMAIL              — default noreply@lekker.network
  *   SYSTEM_FROM_NAME               — default Lekker Chat
- *   SYSTEM_EMAIL_PROVIDER          — auto | smtp2go | inbound | zeptomail (default auto)
  *   SAFETY_REPORT_ALERT_TO         — comma-separated recipients; default warren@ and info@ digitalstudiohub.com
  */
 
-const INBOUND_API_BASE = "https://inbound.new/api/e2";
 const SMTP2GO_SEND_URL = "https://api.smtp2go.com/v3/email/send";
+const SMTP2GO_SEND_TIMEOUT_MS = 20_000;
 
-export type EmailProviderName = "smtp2go" | "inbound" | "zeptomail";
+export type EmailProviderName = "smtp2go";
+export type EmailDeliveryResult = {
+  status: "sent" | "not_configured" | "rejected" | "unconfirmed";
+};
 
-function inboundApiKey(): string {
-  return (process.env.INBOUND_API_KEY || "").trim();
+const LINE_BREAKS = /[\r\n\u0085\u2028\u2029]+/g;
+
+function smtp2goConfig(): { key: string; error?: string } {
+  const key = (process.env.SMTP2GO_CHAT_API_KEY || "").trim();
+  if (!key) return { key: "", error: "SMTP2GO_CHAT_API_KEY is not set" };
+  for (const other of ["SMTP2GO_API_KEY", "SMTP2GO_LEKKER_NETWORK_API_KEY"]) {
+    if (key === (process.env[other] || "").trim()) {
+      return { key: "", error: `SMTP2GO_CHAT_API_KEY must be a dedicated key and must differ from ${other}` };
+    }
+  }
+  if (/[^\x21-\x7e]/.test(key)) {
+    return { key: "", error: "SMTP2GO_CHAT_API_KEY is not valid" };
+  }
+  return { key };
 }
 
-function zeptoApiKey(): string {
-  return (process.env.SYSTEM_ZEPTOMAIL_API_KEY || "").trim();
-}
-
-/** Prefer the lekker.network system-mail key; never log the value. */
 export function smtp2goApiKey(): string {
-  return (
-    (process.env.SMTP2GO_LEKKER_NETWORK_API_KEY || "").trim() ||
-    (process.env.SMTP2GO_API_KEY || "").trim()
-  );
+  return smtp2goConfig().key;
 }
 
-function fromEmail(): string {
-  return (process.env.SYSTEM_FROM_EMAIL || "noreply@lekker.network").trim();
-}
-
-function fromName(): string {
-  return (process.env.SYSTEM_FROM_NAME || "Lekker Chat").trim();
-}
-
-function providerSetting(): string {
-  return (process.env.SYSTEM_EMAIL_PROVIDER || "auto").trim().toLowerCase();
+function sender(): string {
+  const email = (process.env.SYSTEM_FROM_EMAIL || "noreply@lekker.network").trim();
+  const name = process.env.SYSTEM_FROM_NAME ? process.env.SYSTEM_FROM_NAME.trim() : "Lekker Chat";
+  const validAddress = /^[a-z0-9.!#$%&'*+/=?^`{|}~_-]+@lekker\.network$/i.test(email);
+  const forbidden =
+    email.toLowerCase() === "support@lekker.network" ||
+    /delano|digitalstudiohub/i.test(email + " " + name);
+  const validName = !/[<>"\r\n\u0000-\u001f\u007f\u0085\u2028\u2029@,;]/.test(name);
+  if (!validAddress || forbidden || !validName || /[\r\n]/.test(process.env.SYSTEM_FROM_EMAIL || "")) {
+    return "Cledwyn <cledwyn@lekker.network>";
+  }
+  return name ? `${name} <${email}>` : `${email}`;
 }
 
 function normalizeRecipients(to: string | string[]): string[] {
@@ -72,152 +73,129 @@ export function isTransactionalEmailConfigured(): boolean {
 }
 
 export function plannedEmailProviders(): EmailProviderName[] {
-  const setting = providerSetting();
-  const plan: EmailProviderName[] = [];
-  const smtp = isSmtp2goConfigured();
-  const inbound = Boolean(inboundApiKey());
-  const zepto = Boolean(zeptoApiKey());
-
-  if (setting === "zeptomail") {
-    if (zepto) plan.push("zeptomail");
-    return plan;
-  }
-  if (setting === "inbound") {
-    if (inbound) plan.push("inbound");
-    return plan;
-  }
-  // auto, smtp2go, or any other value: SMTP2GO first, inbound fallback, then zepto.
-  if (smtp) plan.push("smtp2go");
-  if (inbound) plan.push("inbound");
-  if (setting !== "smtp2go" && zepto) plan.push("zeptomail");
-  // Explicit smtp2go still falls back to inbound when configured (inbound.new is the documented fallback).
-  return plan;
+  return isSmtp2goConfigured() ? ["smtp2go"] : [];
 }
 
-type ProviderSendResult = { recipient: string; ok: boolean; error?: string };
-
-function logSendResults(provider: EmailProviderName, subject: string, results: ProviderSendResult[]): void {
-  for (const result of results) {
-    if (result.ok) {
-      console.log(`[Email] ${provider} success to ${result.recipient}: ${subject}`);
-    } else {
-      console.error(`[Email] ${provider} failure to ${result.recipient}: ${result.error || "unknown error"}`);
-    }
+export function emailDeliveryMessage(result: EmailDeliveryResult): string {
+  if (result.status === "unconfirmed") {
+    return "We couldn't confirm your email was sent. Please check your inbox before asking for another code.";
   }
+  return "We couldn't send your email. Please try again later.";
 }
 
-async function sendViaSmtp2go(to: string[], subject: string, html: string, text: string): Promise<ProviderSendResult[]> {
-  const key = smtp2goApiKey();
-  if (!key) {
-    return to.map((recipient) => ({ recipient, ok: false, error: "SMTP2GO API key is not set" }));
+export async function deliverTransactionalEmail(
+  to: string | string[],
+  subject: string,
+  html: string,
+  text: string,
+): Promise<EmailDeliveryResult> {
+  const finish = (status: EmailDeliveryResult["status"], detail: string): EmailDeliveryResult => {
+    if (status === "sent") console.log(`[Email] smtp2go success`);
+    else console.error(`[Email] smtp2go ${status}: ${detail}`);
+    return { status };
+  };
+
+  const recipients = normalizeRecipients(to);
+  if (!recipients.length) return finish("rejected", "No recipients provided");
+  if (recipients.some((recipient) => /[\r\n\u0085\u2028\u2029]/.test(recipient))) {
+    return finish("rejected", "Invalid recipient");
   }
-  const senderName = fromName();
-  const senderEmail = fromEmail();
-  const response = await fetch(SMTP2GO_SEND_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Smtp2go-Api-Key": key,
-    },
-    body: JSON.stringify({
-      sender: senderName ? `${senderName} <${senderEmail}>` : senderEmail,
-      to,
-      subject,
-      html_body: html,
-      text_body: text,
-    }),
-  });
-  const payload: any = await response.json().catch(() => ({}));
-  const data = payload?.data || {};
-  const detail = data.error || data.error_code || (!response.ok ? `HTTP ${response.status}` : "");
-  const failedCount = Number(data.failed || 0);
-  const failures = Array.isArray(data.failures) ? data.failures : [];
-  const failedAddresses = new Set(
-    failures
-      .map((item: any) => String(item?.email || item?.address || item?.recipient || "").trim().toLowerCase())
-      .filter(Boolean),
-  );
-  if (!response.ok || data.error || data.error_code) {
-    return to.map((recipient) => ({
-      recipient,
-      ok: false,
-      error: String(detail || `SMTP2GO send failed (${response.status})`).slice(0, 500),
-    }));
-  }
-  if (failedCount > 0 || failedAddresses.size > 0) {
-    return to.map((recipient) => {
-      const failed = failedAddresses.size ? failedAddresses.has(recipient.toLowerCase()) : true;
-      return {
-        recipient,
-        ok: !failed,
-        error: failed ? `SMTP2GO rejected recipient`.slice(0, 500) : undefined,
-      };
+
+  const config = smtp2goConfig();
+  if (!config.key) return finish("not_configured", config.error || "Email is not configured");
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let response: Response;
+  let raw: string;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("timeout"));
+      }, SMTP2GO_SEND_TIMEOUT_MS);
     });
+    const request = (async () => {
+      const res = await fetch(SMTP2GO_SEND_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Smtp2go-Api-Key": config.key,
+        },
+        body: JSON.stringify({
+          sender: sender(),
+          to: recipients,
+          subject: String(subject).replace(LINE_BREAKS, " "),
+          html_body: html,
+          text_body: text,
+        }),
+        redirect: "error",
+        signal: controller.signal,
+      });
+      // The status alone decides these cases; the body is not needed.
+      if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+        void res.body?.cancel().catch(() => {});
+        return { res, body: "" };
+      }
+      if (res.status >= 500 || res.status === 408) {
+        void res.body?.cancel().catch(() => {});
+        return { res, body: "" };
+      }
+      return { res, body: await res.text() };
+    })();
+    const completed = await Promise.race([request, timeout]);
+    response = completed.res;
+    raw = completed.body;
+  } catch {
+    return finish("unconfirmed", "We couldn't confirm the email was sent (request timed out or failed)");
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  const emailId = String(data.email_id || "");
-  const succeeded = Number(data.succeeded || 0);
-  if (!emailId && succeeded < 1) {
-    return to.map((recipient) => ({ recipient, ok: false, error: "SMTP2GO returned no email id" }));
-  }
-  return to.map((recipient) => ({ recipient, ok: true }));
-}
 
-async function sendViaInbound(to: string[], subject: string, html: string, text: string): Promise<ProviderSendResult[]> {
-  const key = inboundApiKey();
-  if (!key) {
-    return to.map((recipient) => ({ recipient, ok: false, error: "INBOUND_API_KEY is not set" }));
+  const status = response.status;
+  if (status >= 400 && status < 500 && status !== 408) {
+    return finish("rejected", `SMTP2GO rejected the email (HTTP ${status})`);
   }
-  const res = await fetch(`${INBOUND_API_BASE}/emails`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${key}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      from: `${fromName()} <${fromEmail()}>`,
-      to,
-      subject,
-      html,
-      text,
-    }),
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    const error = `Lekker Mail send failed: ${res.status} ${body}`.slice(0, 500);
-    return to.map((recipient) => ({ recipient, ok: false, error }));
+  if (!response.ok) {
+    return finish("unconfirmed", `We couldn't confirm the email was sent (HTTP ${status})`);
   }
-  return to.map((recipient) => ({ recipient, ok: true }));
-}
 
-async function sendViaZeptomail(to: string[], subject: string, html: string, text: string): Promise<ProviderSendResult[]> {
-  const key = zeptoApiKey();
-  if (!key) {
-    return to.map((recipient) => ({ recipient, ok: false, error: "SYSTEM_ZEPTOMAIL_API_KEY is not set" }));
+  let payload: any;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    payload = null;
   }
-  const results: ProviderSendResult[] = [];
-  for (const recipient of to) {
-    const res = await fetch("https://api.zeptomail.com/v1.1/email", {
-      method: "POST",
-      headers: {
-        Authorization: key,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        from: { address: fromEmail(), name: fromName() },
-        to: [{ email_address: { address: recipient } }],
-        subject,
-        htmlbody: html,
-        textbody: text,
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      results.push({ recipient, ok: false, error: `Zeptomail send failed: ${res.status} ${body}`.slice(0, 500) });
-    } else {
-      results.push({ recipient, ok: true });
+  const data = payload && typeof payload === "object" ? payload.data : null;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return finish("unconfirmed", "We couldn't confirm the email was sent (unclear answer)");
+  }
+
+  const failed = data.failed ?? 0;
+  const failures = data.failures ?? [];
+  const succeeded = data.succeeded;
+  if (
+    typeof failed !== "number" ||
+    !Array.isArray(failures) ||
+    (succeeded !== undefined && typeof succeeded !== "number")
+  ) {
+    return finish("unconfirmed", "We couldn't confirm the email was sent (unclear answer)");
+  }
+  if (data.error || data.error_code || failed > 0 || failures.length > 0) {
+    if (typeof succeeded === "number" && succeeded > 0) {
+      return finish("unconfirmed", "We couldn't confirm the email was sent to every recipient");
     }
+    return finish("rejected", "SMTP2GO rejected the email");
   }
-  return results;
+  if (
+    typeof data.email_id !== "string" ||
+    !data.email_id.trim() ||
+    typeof succeeded !== "number" ||
+    succeeded !== recipients.length
+  ) {
+    return finish("unconfirmed", "We couldn't confirm the email was sent (unclear answer)");
+  }
+  return finish("sent", "");
 }
 
 export async function sendTransactionalEmail(
@@ -226,42 +204,16 @@ export async function sendTransactionalEmail(
   html: string,
   text: string,
 ): Promise<boolean> {
-  const recipients = normalizeRecipients(to);
-  if (!recipients.length) {
-    console.error("[Email] No recipients provided");
-    return false;
-  }
+  return (await deliverTransactionalEmail(to, subject, html, text)).status === "sent";
+}
 
-  const providers = plannedEmailProviders();
-  if (!providers.length) {
-    console.error("[Email] No SMTP2GO, INBOUND_API_KEY, or SYSTEM_ZEPTOMAIL_API_KEY configured");
-    return false;
-  }
-
-  let pending = recipients;
-  let anySuccess = false;
-  for (const provider of providers) {
-    if (!pending.length) break;
-    try {
-      const results =
-        provider === "smtp2go"
-          ? await sendViaSmtp2go(pending, subject, html, text)
-          : provider === "inbound"
-            ? await sendViaInbound(pending, subject, html, text)
-            : await sendViaZeptomail(pending, subject, html, text);
-      logSendResults(provider, subject, results);
-      if (results.some((result) => result.ok)) anySuccess = true;
-      pending = results.filter((result) => !result.ok).map((result) => result.recipient);
-    } catch (err: any) {
-      const error = String(err?.message || err).slice(0, 500);
-      logSendResults(
-        provider,
-        subject,
-        pending.map((recipient) => ({ recipient, ok: false, error })),
-      );
-    }
-  }
-  return pending.length === 0 && anySuccess;
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function otpEmailHtml(opts: {
@@ -289,7 +241,7 @@ function otpEmailHtml(opts: {
           </tr>
           <tr>
             <td style="padding:32px 24px;">
-              <p style="margin:0 0 16px;color:#FFFFFF;font-size:16px;">Hi ${opts.firstName},</p>
+              <p style="margin:0 0 16px;color:#FFFFFF;font-size:16px;">Hi ${escapeHtml(opts.firstName)},</p>
               <p style="margin:0 0 24px;color:#B0B0B0;font-size:14px;line-height:22px;">
                 ${opts.body}
               </p>
@@ -297,7 +249,7 @@ function otpEmailHtml(opts: {
                 <tr>
                   <td align="center" style="padding:16px 0;">
                     <div style="background-color:#1A1A1A;border:2px solid #F5B800;border-radius:12px;padding:20px 32px;display:inline-block;">
-                      <span style="font-size:36px;font-weight:700;color:#F5B800;letter-spacing:12px;font-family:monospace;">${opts.code}</span>
+                      <span style="font-size:36px;font-weight:700;color:#F5B800;letter-spacing:12px;font-family:monospace;">${escapeHtml(opts.code)}</span>
                     </div>
                   </td>
                 </tr>
@@ -322,7 +274,7 @@ function otpEmailHtml(opts: {
 </html>`;
 }
 
-export async function sendEmailVerificationEmail(toEmail: string, code: string, firstName: string): Promise<boolean> {
+export async function sendEmailVerificationEmailDetailed(toEmail: string, code: string, firstName: string): Promise<EmailDeliveryResult> {
   const subject = `${code} is your Lekker Chat email verification code`;
   const text = `Hi ${firstName},\n\nYour Lekker Chat verification code is ${code}. It expires in 15 minutes.\n\nIf you didn't request this, ignore this email.`;
   const html = otpEmailHtml({
@@ -333,11 +285,15 @@ export async function sendEmailVerificationEmail(toEmail: string, code: string, 
     ignoreLine: "If you didn't create a Lekker Chat account, you can safely ignore this email.",
   });
   try {
-    return await sendTransactionalEmail(toEmail, subject, html, text);
-  } catch (error) {
-    console.error("[Email] Failed to send email verification:", error);
-    return false;
+    return await deliverTransactionalEmail(toEmail, subject, html, text);
+  } catch {
+    console.error("[Email] Failed to send email verification");
+    return { status: "unconfirmed" };
   }
+}
+
+export async function sendEmailVerificationEmail(toEmail: string, code: string, firstName: string): Promise<boolean> {
+  return (await sendEmailVerificationEmailDetailed(toEmail, code, firstName)).status === "sent";
 }
 
 export async function sendPasswordResetEmail(toEmail: string, code: string, firstName: string): Promise<boolean> {
@@ -352,8 +308,8 @@ export async function sendPasswordResetEmail(toEmail: string, code: string, firs
   });
   try {
     return await sendTransactionalEmail(toEmail, subject, html, text);
-  } catch (error) {
-    console.error("[Email] Failed to send password reset email:", error);
+  } catch {
+    console.error("[Email] Failed to send password reset email");
     return false;
   }
 }
@@ -372,11 +328,11 @@ export async function sendSafetyReportAlertEmail(
     const alert = buildSafetyReportAlert(input);
     const ok = await sendTransactionalEmail(alert.to, alert.subject, alert.html, alert.text);
     if (!ok) {
-      console.error("[Email] Safety report alert was not fully delivered", { to: alert.to, subject: alert.subject });
+      console.error("[Email] Safety report alert was not fully confirmed");
     }
     return ok;
-  } catch (error) {
-    console.error("[Email] Failed to send safety report alert:", error);
+  } catch {
+    console.error("[Email] Failed to send safety report alert");
     return false;
   }
 }

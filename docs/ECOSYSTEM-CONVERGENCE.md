@@ -29,7 +29,7 @@ Android / iOS (Expo)
 chat.lekker.network  (Cloud Run Express + Neon Lekker_Chat)
     ├── Own users / chats / feed / JWT
     ├── WhatsApp OTP (Twilio)          ✅ ecosystem-aligned
-    ├── Transactional email            ✅ Lekker Mail / Zeptomail (was Replit Gmail)
+    ├── Transactional email            ✅ SMTP2GO (was Replit Gmail)
     ├── Object storage                 ✅ GCS ADC (was Replit sidecar)
     ├── Directory + enquiries          → Network /api/v1/*          ✅
     ├── Mail tab                       → Network mobile email       ✅
@@ -48,7 +48,7 @@ Chat was built as a **standalone Replit messaging app**, then bolted onto Networ
 
 | # | Area | Ecosystem standard | Chat today | Severity | Status |
 |---|------|--------------------|------------|----------|--------|
-| 1 | Transactional email | Lekker Mail / Zeptomail | Replit Gmail connector | Critical | **Done** (`15fc50c`) |
+| 1 | Transactional email | SMTP2GO | Replit Gmail connector | Critical | **Done** (`15fc50c`) |
 | 2 | Object storage | GCS ADC on Cloud Run | Replit `127.0.0.1:1106` sidecar | Critical | **Done** (`15fc50c`) |
 | 3 | Cledwyn | Network workspace + consumer generalist (`XAI`) | Verified → Network workspace advisor; others → Network `mode=generalist` (Chat proxies only) | Critical | **Done** (needs Network publish for generalist) |
 | 4 | Identity SoT | Network users / workspaces | Own `users` + sync-lekker | High | Open |
@@ -96,7 +96,7 @@ Contact is always stored server-side so the seeker can keep chatting; it is **no
 
 ### Phase A — Platform foundations ✅ / in progress
 
-1. ✅ Kill Replit Gmail → Lekker Mail / Zeptomail  
+1. ✅ Kill Replit Gmail → SMTP2GO  
 2. ✅ Kill Replit object sidecar → GCS ADC + Cloud Run env pins  
 3. Pin secrets in `cloudbuild.yaml` so deploys do not drop mail/storage  
 
@@ -135,8 +135,7 @@ Contact is always stored server-side so the seeker can keep chatting; it is **no
 
 | Env / secret | Purpose |
 |--------------|---------|
-| `INBOUND_API_KEY` | Lekker Mail transactional send |
-| `SYSTEM_ZEPTOMAIL_API_KEY` | Optional fallback |
+| `SMTP2GO_CHAT_API_KEY` | Dedicated Lekker Chat transactional send |
 | `OBJECT_STORAGE_BACKEND=gcs` | Force ADC path |
 | `PRIVATE_OBJECT_DIR` | `/lekkernetworkbucket/lekker-chat/private` |
 | `PUBLIC_OBJECT_SEARCH_PATHS` | `/lekkernetworkbucket/lekker-chat/public` |
